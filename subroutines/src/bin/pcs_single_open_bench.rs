@@ -1,15 +1,15 @@
-//! PCS single-open benchmark — one backend, one nv, one heavy phase per
-//! process.
+//! PCS single-open benchmark — one backend and one nv per process.
 //!
 //! Env vars:
 //!   PCS_BENCH_BACKEND   required — single backend name
 //!   PCS_BENCH_NV        required — single nv integer
 //!   PCS_BENCH_SEED      optional — u64 seed for deterministic (poly, point)
-//! generation   PCS_BENCH_THREADS   optional — rayon thread count, default
-//! num_cpus   PCS_PROFILE         optional — if set (non-empty, non-zero),
-//! binary refuses to run                                and returns an error.
-//! Profiling CSV must not be intermixed                                with
-//! benchmark output.
+//!   PCS_BENCH_THREADS   optional — rayon thread count, default num_cpus
+//!   PCS_BENCH_HEAVY_REPS optional — repetitions for setup, trim, commitment,
+//!                            and opening, default 5
+//!   PCS_PROFILE         optional — if set (non-empty, non-zero), binary
+//!                         refuses to run. Profiling CSV must not be intermixed
+//!                         with benchmark output.
 //!
 //! Output: CSV lines with columns
 //!   backend,nv,N,phase,scope,elapsed_ms,heavy_invocations,verify_iterations,
@@ -31,6 +31,7 @@ use subroutines::pcs::{
 
 type E = Bls12_381;
 const VERIFY_REPS: usize = 100;
+const DEFAULT_HEAVY_REPS: usize = 5;
 const MAX_NV: usize = 24;
 
 // ── fixed CSV schema (13 columns) ──
@@ -97,6 +98,23 @@ fn parse_threads() -> usize {
         })
 }
 
+fn parse_heavy_reps() -> Result<usize, PCSError> {
+    match env::var("PCS_BENCH_HEAVY_REPS") {
+        Ok(raw) => {
+            let reps = raw.trim().parse::<usize>().map_err(|_| {
+                PCSError::InvalidParameters(format!("PCS_BENCH_HEAVY_REPS invalid: '{raw}'"))
+            })?;
+            if reps == 0 || reps > 100 {
+                return Err(PCSError::InvalidParameters(format!(
+                    "PCS_BENCH_HEAVY_REPS must be in 1..=100, got {reps}"
+                )));
+            }
+            Ok(reps)
+        },
+        Err(_) => Ok(DEFAULT_HEAVY_REPS),
+    }
+}
+
 /// The legacy trait-open measurement is an audit-only metric.  It is disabled
 /// by default so it cannot add avoidable heat or runtime to paper-data runs.
 fn include_legacy_trait_open() -> bool {
@@ -136,6 +154,69 @@ fn peak_rss_string() -> String {
     // The binary emits "unavailable"; the runner post-processes the CSV
     // to fill in the actual peak RSS from time's stderr output.
     "unavailable".to_string()
+}
+
+fn heavy_stats_ms(samples_ns: &[u128]) -> (f64, f64) {
+    assert!(!samples_ns.is_empty());
+    let mean_ns = samples_ns.iter().sum::<u128>() as f64 / samples_ns.len() as f64;
+    let mut ordered = samples_ns.to_vec();
+    ordered.sort_unstable();
+    let median_ns = if ordered.len() % 2 == 1 {
+        ordered[ordered.len() / 2] as f64
+    } else {
+        let hi = ordered.len() / 2;
+        (ordered[hi - 1] as f64 + ordered[hi] as f64) / 2.0
+    };
+    (mean_ns / 1e6, median_ns / 1e6)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_heavy_results(
+    name: &str,
+    nv: usize,
+    n: usize,
+    threads: usize,
+    phase: &str,
+    scope: &str,
+    api: &str,
+    samples_ns: &[u128],
+) {
+    let rss = peak_rss_string();
+    for (idx, elapsed_ns) in samples_ns.iter().enumerate() {
+        emit(&[
+            name.into(),
+            nv.to_string(),
+            n.to_string(),
+            format!("{phase}_sample"),
+            format!("{scope}_rep_{}", idx + 1),
+            format!("{}", *elapsed_ns as f64 / 1e6),
+            "1".into(),
+            "0".into(),
+            threads.to_string(),
+            "0".into(),
+            "pass".into(),
+            api.into(),
+            rss.clone(),
+        ]);
+    }
+    let (mean_ms, median_ms) = heavy_stats_ms(samples_ns);
+    for (stat, elapsed_ms) in [("mean", mean_ms), ("median", median_ms)] {
+        emit(&[
+            name.into(),
+            nv.to_string(),
+            n.to_string(),
+            format!("{phase}_{stat}"),
+            format!("{scope}_summary"),
+            format!("{elapsed_ms}"),
+            samples_ns.len().to_string(),
+            "0".into(),
+            threads.to_string(),
+            "0".into(),
+            "pass".into(),
+            api.into(),
+            rss.clone(),
+        ]);
+    }
 }
 
 // ── deterministic poly/point generation ──
@@ -280,71 +361,71 @@ where
 
 macro_rules! bench_common_phases {
     ($PCS:ty, $name:expr, $nv:expr, $n:expr, $threads:expr, $rng:expr) => {{
+        let heavy_reps = parse_heavy_reps()?;
         let rng_shared = &mut test_rng(); // for SRS only
-        let srs = {
+        let mut srs_samples = Vec::with_capacity(heavy_reps);
+        let mut last_srs = None;
+        for _ in 0..heavy_reps {
             let t = Instant::now();
             let s = <$PCS>::gen_srs_for_testing(rng_shared, $nv)?;
-            emit(&[
-                $name.into(),
-                ($nv).to_string(),
-                ($n).to_string(),
-                "srs".into(),
-                "setup".into(),
-                format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-                "1".into(),
-                "0".into(),
-                ($threads).to_string(),
-                "0".into(),
-                "pass".into(),
-                "-".into(),
-                peak_rss_string(),
-            ]);
-            s
-        };
-        let (ck, vk) = {
+            srs_samples.push(t.elapsed().as_nanos());
+            last_srs = Some(s);
+        }
+        emit_heavy_results($name, $nv, $n, $threads, "srs", "setup", "-", &srs_samples);
+        let srs = last_srs.expect("heavy repetitions are nonzero");
+
+        let mut trim_samples = Vec::with_capacity(heavy_reps);
+        let mut last_trim = None;
+        for _ in 0..heavy_reps {
             let t = Instant::now();
-            let (c, v) = <$PCS>::trim(&srs, None, Some($nv))?;
-            emit(&[
-                $name.into(),
-                ($nv).to_string(),
-                ($n).to_string(),
-                "trim".into(),
-                "trim".into(),
-                format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-                "1".into(),
-                "0".into(),
-                ($threads).to_string(),
-                "0".into(),
-                "pass".into(),
-                "-".into(),
-                peak_rss_string(),
-            ]);
-            (c, v)
-        };
+            let trimmed = <$PCS>::trim(&srs, None, Some($nv))?;
+            trim_samples.push(t.elapsed().as_nanos());
+            last_trim = Some(trimmed);
+        }
+        emit_heavy_results($name, $nv, $n, $threads, "trim", "trim", "-", &trim_samples);
+        let (ck, vk) = last_trim.expect("heavy repetitions are nonzero");
         (ck, vk)
     }};
 }
 
 macro_rules! bench_commit_phase {
     ($PCS:ty, $name:expr, $nv:expr, $n:expr, $threads:expr, $ck:expr, $poly:expr) => {{
-        let t = Instant::now();
-        let c = <$PCS>::commit(&$ck, &$poly)?;
-        emit(&[
-            $name.into(),
-            ($nv).to_string(),
-            ($n).to_string(),
-            "commit".into(),
-            "commit".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            ($threads).to_string(),
-            "0".into(),
-            "pass".into(),
-            "-".into(),
-            peak_rss_string(),
-        ]);
-        c
+        let heavy_reps = parse_heavy_reps()?;
+        let mut samples = Vec::with_capacity(heavy_reps);
+        let mut last_commitment = None;
+        for _ in 0..heavy_reps {
+            let t = Instant::now();
+            let commitment = <$PCS>::commit(&$ck, &$poly)?;
+            samples.push(t.elapsed().as_nanos());
+            last_commitment = Some(commitment);
+        }
+        emit_heavy_results($name, $nv, $n, $threads, "commit", "commit", "-", &samples);
+        last_commitment.expect("heavy repetitions are nonzero")
+    }};
+}
+
+macro_rules! bench_open_phase {
+    ($name:expr, $nv:expr, $n:expr, $threads:expr, $api:expr, $open:expr) => {{
+        let heavy_reps = parse_heavy_reps()?;
+        let mut samples = Vec::with_capacity(heavy_reps);
+        let mut last_opening = None;
+        for _ in 0..heavy_reps {
+            let t = Instant::now();
+            let opening = $open?;
+            samples.push(t.elapsed().as_nanos());
+            last_opening = Some(opening);
+        }
+        emit_heavy_results(
+            $name,
+            $nv,
+            $n,
+            $threads,
+            "core_open",
+            "core_open_prebound",
+            $api,
+            &samples,
+        );
+        last_opening.expect("heavy repetitions are nonzero")
     }};
 }
 
@@ -364,26 +445,14 @@ fn bench_mkzg(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        let (p, e) = PCS::open(&ck, &poly, &point)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "trait_open_no_recommit".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+    let (proof, eval) = bench_open_phase!(
+        name,
+        nv,
+        n,
+        threads,
+        "trait_open_no_recommit",
+        PCS::open(&ck, &poly, &point)
+    );
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;
@@ -405,26 +474,14 @@ fn bench_mulcs(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        let (p, e) = PCS::open(&ck, &poly, &point)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "trait_open_no_recommit".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+    let (proof, eval) = bench_open_phase!(
+        name,
+        nv,
+        n,
+        threads,
+        "trait_open_no_recommit",
+        PCS::open(&ck, &poly, &point)
+    );
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;
@@ -448,28 +505,12 @@ fn bench_vela(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        // eval part of protocol-internal computation; include in timing.
+    let (proof, eval) = bench_open_phase!(name, nv, n, threads, "open_with_commitment", {
+        // Evaluation is part of protocol-internal computation and remains in
+        // every timed opening repetition.
         let val = poly.evaluate(&point).unwrap();
-        let (p, e) = VelaPCS::<E>::open_with_commitment(&ck, &poly, &point, val, &com)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "open_with_commitment".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+        VelaPCS::<E>::open_with_commitment(&ck, &poly, &point, val, &com)
+    });
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;
@@ -491,26 +532,14 @@ fn bench_gemini(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        let (p, e) = GeminiPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "open_with_commitment".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+    let (proof, eval) = bench_open_phase!(
+        name,
+        nv,
+        n,
+        threads,
+        "open_with_commitment",
+        GeminiPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)
+    );
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;
@@ -532,26 +561,14 @@ fn bench_samaritan(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        let (p, e) = SamaritanPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "open_with_commitment".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+    let (proof, eval) = bench_open_phase!(
+        name,
+        nv,
+        n,
+        threads,
+        "open_with_commitment",
+        SamaritanPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)
+    );
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;
@@ -573,26 +590,14 @@ fn bench_zeromorph(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        let (p, e) = ZeromorphPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "open_with_commitment".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+    let (proof, eval) = bench_open_phase!(
+        name,
+        nv,
+        n,
+        threads,
+        "open_with_commitment",
+        ZeromorphPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)
+    );
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;
@@ -614,26 +619,14 @@ fn bench_carina(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        let (p, e) = CarinaPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "open_with_commitment".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+    let (proof, eval) = bench_open_phase!(
+        name,
+        nv,
+        n,
+        threads,
+        "open_with_commitment",
+        CarinaPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)
+    );
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;
@@ -655,26 +648,14 @@ fn bench_mercury(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        let (p, e) = MercuryPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "open_with_commitment".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+    let (proof, eval) = bench_open_phase!(
+        name,
+        nv,
+        n,
+        threads,
+        "open_with_commitment",
+        MercuryPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)
+    );
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;
@@ -696,26 +677,14 @@ fn bench_chopin(
     let poly = seeded_poly(&poly_seed, nv);
     let point = seeded_point(&point_seed, nv);
     let com = bench_commit_phase!(PCS, name, nv, n, threads, ck, poly);
-    let (proof, eval) = {
-        let t = Instant::now();
-        let (p, e) = ChopinPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)?;
-        emit(&[
-            name.into(),
-            nv.to_string(),
-            n.to_string(),
-            "core_open".into(),
-            "core_open_prebound".into(),
-            format!("{}", t.elapsed().as_secs_f64() * 1000.0),
-            "1".into(),
-            "0".into(),
-            threads.to_string(),
-            "0".into(),
-            "pass".into(),
-            "open_with_commitment".into(),
-            peak_rss_string(),
-        ]);
-        (p, e)
-    };
+    let (proof, eval) = bench_open_phase!(
+        name,
+        nv,
+        n,
+        threads,
+        "open_with_commitment",
+        ChopinPCS::<E>::open_with_commitment(&ck, &poly, &point, &com)
+    );
     verify_loop::<PCS>(name, nv, n, threads, &vk, &com, &point, &eval, &proof)?;
     if include_legacy_trait_open() {
         legacy_trait_open::<PCS>(name, nv, n, threads, &ck, &mut test_rng())?;

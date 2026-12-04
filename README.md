@@ -7,7 +7,8 @@ schemes (MLPCSs), together with a HyperPlonk integration and comparable
 research implementations of several published PCS baselines.
 
 - **Vela** targets compact proofs and fast verification. Its opening proof has
-  `2 G1 + 4 F` cryptographic elements.
+  `2 G1 + 3 F` cryptographic elements; the fourth evaluation is recovered by
+  the verifier from the Laurent evaluation identity.
 - **Carina** targets prover efficiency while retaining a compact proof and a
   low verifier cost. Its opening proof has `4 G1 + 8 F` cryptographic
   elements.
@@ -44,9 +45,13 @@ cargo test -p hyperplonk --test carina_backend
 ## Reproducible benchmarks
 
 The single-opening benchmark measures setup, trimming, commitment, opening,
-and verification separately. Opening is measured with a precomputed statement
-commitment so it does not accidentally include a second size-`N` commitment.
-Each backend and dimension is executed in its own process by the matrix runner.
+and verification separately. Setup, trimming, commitment, and opening retain
+five raw samples by default and report both their mean and median; verification
+reports the mean and median of 100 repetitions. Opening is measured with a
+precomputed statement commitment so it does not accidentally include a second
+size-`N` commitment. Each backend and dimension is executed in its own process
+by the matrix runner. Set `PCS_BENCH_HEAVY_REPS` to adjust the heavy-phase
+repetition count.
 
 ```bash
 cargo build --release -p subroutines --bin pcs_single_open_bench

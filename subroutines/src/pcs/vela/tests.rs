@@ -37,7 +37,7 @@ fn test_commit_open_verify() -> Result<(), PCSError> {
     Ok(())
 }
 
-// ── Proof shape: exactly 2 G1 + 4 F ──
+// ── Proof shape: exactly 2 G1 + 3 F ──
 #[test]
 fn test_proof_shape_bytes() -> Result<(), PCSError> {
     let mut rng = test_rng();
@@ -57,13 +57,19 @@ fn test_proof_shape_bytes() -> Result<(), PCSError> {
     };
     let mut all = vec![];
     proof.serialize_compressed(&mut all).unwrap();
-    // 2 G1 + 4 F + a small mu (usize). Assert the group/field payload matches.
-    assert!(all.len() >= 2 * g1 + 4 * fr);
+    // Exact shape: 2 compressed G1 + 3 compressed scalar-field elements =
+    // 192 B cryptographic payload; the mu (usize) metadata brings the
+    // serialized proof to 200 B.
+    let payload = 2 * g1 + 3 * fr;
+    assert_eq!(g1, 48, "compressed G1 must be 48 B");
+    assert_eq!(fr, 32, "compressed scalar field element must be 32 B");
+    assert_eq!(payload, 192, "cryptographic payload must be 192 B");
+    assert_eq!(all.len(), 200, "serialized proof must be 200 B");
     println!(
-        "VelaPCS proof: 2 G1 ({} B) + 4 F ({} B) = {} B payload; serialized {} B",
+        "VelaPCS proof: 2 G1 ({} B) + 3 F ({} B) = {} B payload; serialized {} B",
         g1,
         fr,
-        2 * g1 + 4 * fr,
+        payload,
         all.len()
     );
     Ok(())
@@ -134,7 +140,10 @@ macro_rules! tamper_test {
 tamper_test!(test_reject_tampered_f_z, f_z);
 tamper_test!(test_reject_tampered_f_z_inv, f_z_inv);
 tamper_test!(test_reject_tampered_hbar_z, hbar_z);
-tamper_test!(test_reject_tampered_hbar_z_inv, hbar_z_inv);
+// Note: there is no hbar_z_inv field to tamper with — w_1 = hbar(z^{-1}) is
+// recovered by the verifier. Tampering with any explicit evaluation changes
+// both the recovered w_1 and the Fiat-Shamir alpha, so the old pi must be
+// rejected (covered by the three tamper tests above).
 
 #[test]
 fn test_reject_tampered_cm_hbar() -> Result<(), PCSError> {
@@ -188,8 +197,20 @@ fn test_reject_tampered_alpha_via_transcript_desync() -> Result<(), PCSError> {
     t.append_serializable_element(LABEL_CM_HBAR, &proof.cm_hbar)?;
     let z = t.get_and_append_challenge_vectors(LABEL_Z, 1)?[0];
     let z_inv = validate_z(z)?;
+    // Recover w_1 exactly as the verifier does (the field no longer exists).
+    let t_z = eval_tensor(4, &point, z);
+    let t_z_inv = eval_tensor(4, &point, z_inv);
+    let hbar_z_inv = recover_hbar_z_inv(
+        z,
+        value,
+        proof.f_z,
+        proof.f_z_inv,
+        proof.hbar_z,
+        t_z,
+        t_z_inv,
+    );
     let rf = two_point_remainder(z, proof.f_z, z_inv, proof.f_z_inv)?;
-    let rh = two_point_remainder(z, proof.hbar_z, z_inv, proof.hbar_z_inv)?;
+    let rh = two_point_remainder(z, proof.hbar_z, z_inv, hbar_z_inv)?;
     let bogus_alpha = Fr::rand(&mut rng);
     let q = build_quotient(&coeffs, &hbar_coeffs, &rf, &rh, bogus_alpha, z + z_inv);
     let bogus_pi = ck.commit(&q)?;
@@ -275,8 +296,10 @@ fn test_two_point_remainder_duplicate_rejected() {
 // ── Batching decoupling attack: two individually-false evaluations that the
 //    attacker hopes cancel under alpha must be rejected. We craft a proof with
 //    both f_z and hbar_z shifted so that (delta_f + alpha delta_h) could vanish
-//    only for a specific alpha; the FS alpha is drawn after the evals, so it
-// will    not match, and additionally the identity check fails. ──
+//    only for a specific alpha; the FS alpha is drawn after the evals AND the
+//    recovered w_1 are bound into the transcript, so it will not match, and
+//    the recovered w_1 is itself tied to the tampered evals through the
+//    Laurent identity and the KZG relation. ──
 #[test]
 fn test_batching_decoupling_attack_rejected() -> Result<(), PCSError> {
     let mut rng = test_rng();
@@ -285,9 +308,10 @@ fn test_batching_decoupling_attack_rejected() -> Result<(), PCSError> {
     let point = rand_point(4, &mut rng);
     let com = VelaPCS::<E>::commit(&ck, &poly)?;
     let (mut proof, value) = VelaPCS::<E>::open(&ck, &poly, &point)?;
-    // Shift both f_z and hbar_z; a naive batching-only check might be fooled for
-    // some alpha, but VelaPCS binds alpha after the evals and also runs the
-    // identity check.
+    // Shift both f_z and hbar_z; a naive batching-only check might be fooled
+    // for some alpha, but VelaPCS binds alpha after the evals and the
+    // recovered w_1, and the recovered value is authenticated by the same
+    // batched KZG relation.
     let d = Fr::rand(&mut rng);
     proof.f_z += d;
     proof.hbar_z += d;
@@ -338,6 +362,120 @@ fn test_property_structured_matches_direct() {
         let hbar = compute_hbar(&lh, offset);
         assert_eq!(hbar.len(), n - 1);
     }
+}
+
+// ── Property test: recovered w_1 == direct hbar(z^{-1}) ──
+#[test]
+fn test_property_recovery_matches_direct() {
+    let mut rng = test_rng();
+    for nv in [1usize, 2, 4, 6, 8] {
+        let n = 1usize << nv;
+        let coeffs: Vec<Fr> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
+        let r: Vec<Fr> = (0..nv).map(|_| Fr::rand(&mut rng)).collect();
+        let poly = Arc::new(DenseMultilinearExtension::from_evaluations_vec(
+            nv,
+            coeffs.clone(),
+        ));
+        let y = poly.evaluate(&r).unwrap();
+
+        let laurent_h = compute_laurent_h(&coeffs, nv, &r);
+        let hbar = compute_hbar(&laurent_h, n - 1);
+
+        // Random legal z: skip z in {0, 1, -1}.
+        let mut z = Fr::rand(&mut rng);
+        while z.is_zero() || z.square() == Fr::one() {
+            z = Fr::rand(&mut rng);
+        }
+        let z_inv = z.inverse().unwrap();
+
+        // Direct Horner evaluation of hbar at z^{-1}.
+        let direct = horner(&hbar, z_inv);
+
+        // Recovery via the Laurent evaluation identity.
+        let f_z = horner(&coeffs, z);
+        let f_z_inv = horner(&coeffs, z_inv);
+        let hbar_z = horner(&hbar, z);
+        let t_z = eval_tensor(nv, &r, z);
+        let t_z_inv = eval_tensor(nv, &r, z_inv);
+        let recovered = recover_hbar_z_inv(z, y, f_z, f_z_inv, hbar_z, t_z, t_z_inv);
+
+        assert_eq!(
+            direct, recovered,
+            "recovered w_1 != hbar(z^-1) at nv={}",
+            nv
+        );
+    }
+}
+
+// ── Transcript ordering: alpha derived WITHOUT binding the recovered w_1
+//    first must be rejected by the honest verifier (which absorbs the
+//    recovered w_1 under LABEL_HZI before deriving alpha). ──
+#[test]
+fn test_reject_alpha_derived_without_recovered_w1() -> Result<(), PCSError> {
+    let mut rng = test_rng();
+    let (ck, vk) = setup(4);
+    let poly = rand_poly(4, &mut rng);
+    let point = rand_point(4, &mut rng);
+    let com = VelaPCS::<E>::commit(&ck, &poly)?;
+    let (proof, value) = VelaPCS::<E>::open(&ck, &poly, &point)?;
+
+    let coeffs = poly.to_evaluations();
+    let n = 1usize << 4;
+    let laurent_h = compute_laurent_h(&coeffs, 4, &point);
+    let hbar_coeffs = compute_hbar(&laurent_h, n - 1);
+
+    // Replay the honest transcript up to the three explicit evals, but skip
+    // the recovered-w_1 absorption before deriving alpha.
+    let mut t = new_transcript::<E>(4, &com, &point, &value)?;
+    t.append_serializable_element(LABEL_CM_HBAR, &proof.cm_hbar)?;
+    let z = t.get_and_append_challenge_vectors(LABEL_Z, 1)?[0];
+    let z_inv = validate_z(z)?;
+    t.append_field_element(LABEL_FZ, &proof.f_z)?;
+    t.append_field_element(LABEL_FZI, &proof.f_z_inv)?;
+    t.append_field_element(LABEL_HZ, &proof.hbar_z)?;
+    // Wrong order: alpha derived here, without LABEL_HZI.
+    let alpha = t.get_and_append_challenge_vectors(LABEL_ALPHA, 1)?[0];
+
+    let t_z = eval_tensor(4, &point, z);
+    let t_z_inv = eval_tensor(4, &point, z_inv);
+    let hbar_z_inv = recover_hbar_z_inv(
+        z,
+        value,
+        proof.f_z,
+        proof.f_z_inv,
+        proof.hbar_z,
+        t_z,
+        t_z_inv,
+    );
+    let rf = two_point_remainder(z, proof.f_z, z_inv, proof.f_z_inv)?;
+    let rh = two_point_remainder(z, proof.hbar_z, z_inv, hbar_z_inv)?;
+    let q = build_quotient(&coeffs, &hbar_coeffs, &rf, &rh, alpha, z + z_inv);
+    let mut forged = proof.clone();
+    forged.pi = ck.commit(&q)?;
+    assert!(!VelaPCS::<E>::verify(&vk, &com, &point, &value, &forged)?);
+    Ok(())
+}
+
+// ── Domain separation: vela-v1 and vela-v2 transcripts must not mix ──
+#[test]
+fn test_reject_v1_transcript_proof() -> Result<(), PCSError> {
+    let mut rng = test_rng();
+    let (ck, vk) = setup(4);
+    let poly = rand_poly(4, &mut rng);
+    let point = rand_point(4, &mut rng);
+    let com = VelaPCS::<E>::commit(&ck, &poly)?;
+    let value = poly.evaluate(&point).unwrap();
+
+    // Produce a proof under the legacy b"vela-v1" domain; the current
+    // b"vela-v2" verifier must reject it.
+    let mut t = IOPTranscript::new(b"vela-v1");
+    t.append_field_element(LABEL_MU, &Fr::from(4u64))?;
+    t.append_serializable_element(LABEL_CM_F, &com.0)?;
+    t.append_serializable_element(LABEL_POINT, &point.to_vec())?;
+    t.append_field_element(LABEL_VALUE, &value)?;
+    let (proof, _) = vela_open(&ck, &poly, &point, &value, &mut t)?;
+    assert!(!VelaPCS::<E>::verify(&vk, &com, &point, &value, &proof)?);
+    Ok(())
 }
 
 // ── Randomized end-to-end soundness: wrong value always rejected ──

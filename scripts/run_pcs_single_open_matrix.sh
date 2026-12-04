@@ -9,6 +9,7 @@ set -euo pipefail
 #   PCS_BENCH_NV_RANGE    comma-separated list, default: 8,10,12,14,16,18,20
 #   PCS_BENCH_THREADS     rayon thread count, default num_cpus
 #   PCS_BENCH_SEED        u64 seed, default fixed
+#   PCS_BENCH_HEAVY_REPS  repetitions for setup/trim/commit/open, default 5
 #   PCS_BENCH_OUTPUT       output CSV path, default: <repo>/pcs_single_open_results.csv
 #   PCS_BENCH_INCLUDE_LEGACY  set to 1 only for audit-only legacy trait-open rows
 #   PCS_BENCH_RESUME       set to 1 to append only missing backend/NV pairs
@@ -39,6 +40,12 @@ THREADS="${PCS_BENCH_THREADS:-}"
 SEED="${PCS_BENCH_SEED:-}"
 INCLUDE_LEGACY="${PCS_BENCH_INCLUDE_LEGACY:-0}"
 RESUME="${PCS_BENCH_RESUME:-0}"
+HEAVY_REPS="${PCS_BENCH_HEAVY_REPS:-5}"
+
+if ! [[ "$HEAVY_REPS" =~ ^[0-9]+$ ]] || [ "$HEAVY_REPS" -lt 1 ] || [ "$HEAVY_REPS" -gt 100 ]; then
+    echo "ERROR: PCS_BENCH_HEAVY_REPS must be an integer in 1..=100" >&2
+    exit 1
+fi
 
 # ── reject PCS_PROFILE in benchmark mode ──
 PCP="${PCS_PROFILE:-}"
@@ -98,6 +105,7 @@ fi
     echo "threads=${THREADS:-auto}"
     echo "seed=${SEED:-default}"
     echo "include_legacy_trait_open=$INCLUDE_LEGACY"
+    echo "heavy_repetitions=$HEAVY_REPS"
     echo "verify_repetitions=100"
     echo "profile=disabled"
 } > "$METADATA_FILE"
@@ -127,7 +135,7 @@ for nv in "${nvs[@]}"; do
             *) label="$backend" ;;
         esac
         if [ "$RESUME" = "1" ] && awk -F, -v b="$label" -v v="$nv" \
-            '$1 == b && $2 == v && $4 == "core_open" && $11 == "pass" { found = 1 } END { exit !found }' \
+            '$1 == b && $2 == v && $4 == "core_open_median" && $11 == "pass" { found = 1 } END { exit !found }' \
             "$CSV_FILE"; then
             echo "  SKIP completed backend=$backend nv=$nv"
             continue
@@ -142,6 +150,7 @@ for nv in "${nvs[@]}"; do
             PCS_BENCH_NV="$nv"
             PCS_PROFILE=0
             PCS_BENCH_INCLUDE_LEGACY="$INCLUDE_LEGACY"
+            PCS_BENCH_HEAVY_REPS="$HEAVY_REPS"
         )
         if [ -n "$THREADS" ]; then
             ENV+=(PCS_BENCH_THREADS="$THREADS")
@@ -203,7 +212,7 @@ for nv in "${nvs[@]}"; do
         echo "  OK — peak RSS ${PEAK_RSS} bytes"
 
         # Print summary line
-        grep "core_open_prebound" "$LOG_FILE" | head -1 || true
+        grep "core_open_median" "$LOG_FILE" | head -1 || true
     done
 done
 

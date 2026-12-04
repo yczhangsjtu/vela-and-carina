@@ -23,12 +23,22 @@
 //! with [Z(tau)]_2 = [tau^2]_2 - (z+z^{-1}) [tau]_2 + [1]_2 (one G2 scalar
 //! mul).
 //!
+//! Proof compression: the proof omits w_1 = hbar(z^{-1}); the verifier
+//! recovers it from the Laurent evaluation identity as
+//!   w_1 = z * (f_v(z) T_r(z^{-1}) + f_v(z^{-1}) T_r(z) - z hbar(z) - 2y).
+//! This is always defined because the protocol guarantees z != 0 (z^{-1}
+//! exists). The same omission cannot be applied to f_v(z) or f_v(z^{-1}),
+//! because T_r(z) or T_r(z^{-1}) may vanish.
+//!
 //! Fiat-Shamir order (critical):
 //!   1. z is derived after cm_hbar is absorbed;
-//!   2. alpha is derived after all four claimed evaluations are absorbed.
+//!   2. the three transmitted evaluations are absorbed, w_1 is recovered and
+//!      absorbed under LABEL_HZI;
+//!   3. alpha is derived only after all four claimed evaluations (three
+//!      transmitted, one recovered) are absorbed.
 //!
-//! Proof: 2 G1 elements (cm_hbar, pi) + 4 field elements (the four
-//! evaluations).
+//! Proof: 2 G1 elements (cm_hbar, pi) + 3 field elements (f_v(z),
+//! f_v(z^{-1}), hbar(z)); hbar(z^{-1}) is recovered by the verifier.
 
 use crate::pcs::{
     multilinear_kzg::batching::{batch_verify_internal, multi_open_internal, BatchProof},
@@ -58,7 +68,12 @@ pub struct VelaPCS<E: Pairing> {
     phantom: PhantomData<E>,
 }
 
-/// VelaPCS opening proof: 2 group elements + 4 field elements.
+/// VelaPCS opening proof: 2 group elements + 3 field elements.
+///
+/// The fourth evaluation hbar(z^{-1}) is NOT serialized; the verifier
+/// recovers it from the Laurent evaluation identity (see
+/// [`recover_hbar_z_inv`]) and binds it into the transcript under
+/// [`LABEL_HZI`] before deriving the batching challenge alpha.
 #[derive(CanonicalSerialize, CanonicalDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VelaProof<E: Pairing> {
     /// Commitment to the reciprocal witness hbar.
@@ -71,8 +86,6 @@ pub struct VelaProof<E: Pairing> {
     pub f_z_inv: E::ScalarField,
     /// hbar(z)
     pub hbar_z: E::ScalarField,
-    /// hbar(z^{-1})
-    pub hbar_z_inv: E::ScalarField,
     /// number of variables mu (bound into the transcript, checked by verifier)
     pub mu: usize,
 }
@@ -86,6 +99,9 @@ const LABEL_Z: &[u8] = b"vela::z";
 const LABEL_FZ: &[u8] = b"vela::f_z";
 const LABEL_FZI: &[u8] = b"vela::f_z_inv";
 const LABEL_HZ: &[u8] = b"vela::hbar_z";
+// Binds the RECOVERED w_1 = hbar(z^{-1}) into the transcript. This value is
+// no longer a serialized proof field; it is deterministically derived by both
+// prover and verifier via `recover_hbar_z_inv` before alpha is drawn.
 const LABEL_HZI: &[u8] = b"vela::hbar_z_inv";
 const LABEL_ALPHA: &[u8] = b"vela::alpha";
 
@@ -242,7 +258,8 @@ fn new_transcript<E: Pairing>(
     point: &[E::ScalarField],
     value: &E::ScalarField,
 ) -> Result<IOPTranscript<E::ScalarField>, PCSError> {
-    let mut t = IOPTranscript::new(b"vela-v1");
+    // Proof wire format v2: omits hbar(z^{-1}); verifier recovers it.
+    let mut t = IOPTranscript::new(b"vela-v2");
     t.append_field_element(LABEL_MU, &E::ScalarField::from(mu as u64))?;
     t.append_serializable_element(LABEL_CM_F, &cm_f.0)?;
     t.append_serializable_element(LABEL_POINT, &point.to_vec())?;
@@ -289,12 +306,25 @@ fn eval_tensor<F: Field>(mu: usize, r: &[F], x: F) -> F {
     result
 }
 
-/// T_r(x^{-1}); x must be nonzero.
-fn eval_tensor_inv<F: Field>(mu: usize, r: &[F], x: F) -> Result<F, PCSError> {
-    let x_inv = x
-        .inverse()
-        .ok_or_else(|| PCSError::InvalidProof("z is zero in eval_tensor_inv".to_string()))?;
-    Ok(eval_tensor(mu, r, x_inv))
+/// Recover w_1 = hbar(z^{-1}) from the Laurent evaluation identity
+///   z hbar(z) + z^{-1} hbar(z^{-1}) + 2y = f_v(z) T_r(z^{-1}) + f_v(z^{-1})
+/// T_r(z), i.e.
+///   w_1 = z * (f_v(z) T_r(z^{-1}) + f_v(z^{-1}) T_r(z) - z hbar(z) - 2y).
+///
+/// Always defined because the protocol guarantees z != 0. Shared by the
+/// prover (which uses the recovered value to build R_h and the quotient) and
+/// the verifier (which recovers the omitted fourth evaluation); keeping the
+/// formula in one place prevents the two from drifting apart.
+fn recover_hbar_z_inv<F: Field>(
+    z: F,
+    value: F,
+    f_z: F,
+    f_z_inv: F,
+    hbar_z: F,
+    t_z: F,
+    t_z_inv: F,
+) -> F {
+    z * (f_z * t_z_inv + f_z_inv * t_z - z * hbar_z - value.double())
 }
 
 /// Reject z = 0 and z^2 = 1 (so that z, z^{-1} are distinct nonzero points).
@@ -431,7 +461,15 @@ fn vela_open<E: Pairing>(
     let f_z = horner(&coeffs, z);
     let f_z_inv = horner(&coeffs, z_inv);
     let hbar_z = horner(&hbar_coeffs, z);
-    let hbar_z_inv = horner(&hbar_coeffs, z_inv);
+    // Proof compression: rather than a second O(N) Horner pass over hbar at
+    // z^{-1}, recover hbar_z_inv from the Laurent evaluation identity. This
+    // saves one O(N) evaluation — a low-order optimization: the overall
+    // O(N log N) field complexity and the two opening MSM lengths are
+    // unchanged.
+    let t_z = eval_tensor(mu, point, z);
+    // Reuse z_inv from validate_z instead of inverting z a second time.
+    let t_z_inv = eval_tensor(mu, point, z_inv);
+    let hbar_z_inv = recover_hbar_z_inv(z, y, f_z, f_z_inv, hbar_z, t_z, t_z_inv);
 
     transcript.append_field_element(LABEL_FZ, &f_z)?;
     transcript.append_field_element(LABEL_FZI, &f_z_inv)?;
@@ -452,7 +490,6 @@ fn vela_open<E: Pairing>(
             f_z,
             f_z_inv,
             hbar_z,
-            hbar_z_inv,
             mu,
         },
         y,
@@ -508,12 +545,28 @@ fn vela_verify<E: Pairing>(
     transcript.append_field_element(LABEL_FZ, &proof.f_z)?;
     transcript.append_field_element(LABEL_FZI, &proof.f_z_inv)?;
     transcript.append_field_element(LABEL_HZ, &proof.hbar_z)?;
-    transcript.append_field_element(LABEL_HZI, &proof.hbar_z_inv)?;
+    // Recover the omitted fourth evaluation w_1 = hbar(z^{-1}) from the
+    // Laurent evaluation identity (always defined: z != 0 is enforced by
+    // validate_z) and bind it into the transcript BEFORE deriving alpha.
+    let t_z = eval_tensor(mu, point, z);
+    // Reuse z_inv from validate_z instead of inverting z a second time.
+    let t_z_inv = eval_tensor(mu, point, z_inv);
+    let hbar_z_inv = recover_hbar_z_inv(
+        z,
+        *value,
+        proof.f_z,
+        proof.f_z_inv,
+        proof.hbar_z,
+        t_z,
+        t_z_inv,
+    );
+    transcript.append_field_element(LABEL_HZI, &hbar_z_inv)?;
     let alpha = transcript.get_and_append_challenge_vectors(LABEL_ALPHA, 1)?[0];
 
-    // Reconstruct remainders from claimed evaluations only.
+    // Reconstruct remainders from the three transmitted evaluations and the
+    // recovered fourth one.
     let rf = two_point_remainder(z, proof.f_z, z_inv, proof.f_z_inv)?;
-    let rh = two_point_remainder(z, proof.hbar_z, z_inv, proof.hbar_z_inv)?;
+    let rh = two_point_remainder(z, proof.hbar_z, z_inv, hbar_z_inv)?;
 
     // cm_comb = cm_f + alpha cm_hbar - [R(tau)]_1
     let r0 = rf[0] + alpha * rh[0];
@@ -534,12 +587,14 @@ fn vela_verify<E: Pairing>(
         return Ok(false);
     }
 
-    // Symmetric evaluation identity.
-    let t_z_inv = eval_tensor_inv(mu, point, z)?;
-    let t_z = eval_tensor(mu, point, z);
-    let lhs = z * proof.hbar_z + z_inv * proof.hbar_z_inv + value.double();
-    let rhs = proof.f_z * t_z_inv + proof.f_z_inv * t_z;
-    Ok(lhs == rhs)
+    // The recovery formula makes the claimed tuple satisfy the Laurent
+    // identity by definition, so the former scalar equality check is an
+    // identity and is no longer an independent safety check. The soundness
+    // content is: recovery forces the claimed tuple onto the Laurent
+    // identity, and the batched KZG pairing check above certifies that the
+    // three transmitted evaluations AND the recovered fourth evaluation are
+    // the genuine evaluations of f_v and hbar at {z, z^{-1}}.
+    Ok(true)
 }
 
 #[cfg(test)]
